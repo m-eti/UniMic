@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the built-in certificate generator.
 
-UniMic emits its own self-signed certificate when openssl is not around, which
-is the normal case on Windows. A certificate that OpenSSL will not parse means
+UniMic emits its own self-signed certificate when openssl is not around. A certificate that OpenSSL will not parse means
 a browser that will not connect, so this checks the DER is real: the pair
 loads, a verifying client completes a handshake against it, and the SAN carries
 the addresses the phone will actually use.

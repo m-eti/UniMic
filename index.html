@@ -6,8 +6,6 @@
 <meta name="theme-color" content="#111113">
 <title>UniMic</title>
 <style>
-  /* Palette lifted from EZ RENDER / EZ VETRO so this sits in the same family.
-     Both apps are dark-only, so this is too. */
   :root {
     --brand-dark: #0f0f0f;
     --brand-accent: #7c93ed;
@@ -94,8 +92,8 @@
     background: var(--brand-accent); transition: width .06s linear;
   }
   .meter.clipping > i { background: var(--warn); }
+  .meter.spk > i { background: #4ade80; }
 
-  /* Volume slider, styled to the same accent language as the buttons. */
   input[type=range] {
     -webkit-appearance: none; appearance: none;
     width: 100%; height: 22px; margin: 0; background: transparent; cursor: pointer;
@@ -129,8 +127,10 @@
   .stat b {
     display: block; font-size: 17px; font-weight: 600; color: var(--brand-white);
     letter-spacing: normal; text-transform: none; font-variant-numeric: tabular-nums;
-    margin-top: 2px;
+    margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  .stat.wide { grid-column: 1 / -1; }
+  .stat.wide b { font-size: 13px; }
 
   label.row {
     display: flex; align-items: center; justify-content: space-between;
@@ -155,7 +155,7 @@
 </header>
 
 <main>
-  <p class="lede">This phone becomes a microphone on your PC.</p>
+  <p class="lede">This phone becomes a microphone on your PC — and a speaker for it.</p>
 
   <div class="card">
     <button id="start">Start microphone</button>
@@ -185,14 +185,44 @@
   </div>
 
   <div class="card">
+    <h2>Laptop audio</h2>
+    <label class="row">
+      <div>Play laptop audio on this phone<small>The conference comes out of this phone only — never from the laptop speakers — so its echo canceller can remove it from the mic</small></div>
+      <input type="checkbox" id="spkOn" checked>
+    </label>
+
+    <div class="rowlabel">
+      <span>Speaker level</span>
+      <span class="val" id="s-sink">–</span>
+    </div>
+    <div class="meter spk"><i id="spkmeter"></i></div>
+
+    <div class="rowlabel">
+      <span>Speaker volume</span>
+      <span class="val" id="spkvolval">100%</span>
+    </div>
+    <input type="range" id="spkvol" min="0" max="200" step="5" value="100"
+           aria-label="Speaker volume">
+    <div class="ticks"><span>0%</span><span>100%</span><span>200%</span></div>
+
+    <div class="grid">
+      <div class="stat">Spk buffer<b id="s-spkbuf">–</b></div>
+      <div class="stat">Received<b id="s-spkrecv">–</b></div>
+      <div class="stat">Spk dropouts<b id="s-spkunder">–</b></div>
+      <div class="stat">Capturing<b id="s-spkcap">–</b></div>
+    </div>
+    <div class="hint" id="spkhint">In Zoom/Discord select output: UniMic (Phone Speaker). Your laptop speakers stay silent — that is the fix.</div>
+  </div>
+
+  <div class="card">
     <h2>Capture</h2>
     <label class="row">
       <div>Noise suppression<small>Reduces steady background hiss</small></div>
       <input type="checkbox" id="ns" checked>
     </label>
     <label class="row">
-      <div>Echo cancellation<small>Turn off if the PC isn't playing your voice back</small></div>
-      <input type="checkbox" id="ec">
+      <div>Echo cancellation<small>Required now — cancels the laptop audio this phone plays</small></div>
+      <input type="checkbox" id="ec" checked>
     </label>
     <label class="row">
       <div>Auto gain<small>Evens out loud and quiet speech</small></div>
@@ -200,16 +230,65 @@
     </label>
     <label class="row">
       <div>Keep screen awake<small>Stops the phone sleeping mid-call</small></div>
-      <input type="checkbox" id="wake" checked>
+      <input type="checkbox" id="wake" unchecked>
     </label>
-    <div class="hint">These apply the next time you start. Mic volume applies instantly.</div>
+    <div class="hint">These apply the next time you start. Mic and speaker volume apply instantly. Turning echo cancellation off brings the echo back.</div>
   </div>
 </main>
 
+<!-- The lock-screen fix lives here, not in the script alone (see below).
+     These are 1px, not display:none: iOS will not play a display:none
+     <audio> element. -->
+<audio id="spkAudio" playsinline preload="auto"
+       style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none"></audio>
+<audio id="keepAudio" playsinline preload="auto" loop
+       style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none"></audio>
+
 <script>
 const $ = id => document.getElementById(id);
-let ws, ctx, node, gain, stream, wakeLock;
-let running = false, reconnect = 0, sentBytes = 0, clipTimer = null;
+
+/* ==========================================================================
+   Two engines, deliberately separate — this is the iOS lock-screen fix.
+   --------------------------------------------------------------------------
+   micCtx: capture only. getUserMedia -> micGain -> PCM worklet -> WebSocket.
+   spkCtx: playback only. WebSocket -> playback worklet -> spkGain -> output.
+
+   They share nothing: no node, no worklet, no gain connects the two. On
+   iOS a single AudioContext doing both capture and playback can be torn
+   down when the screen locks, and the microphone goes with it. Two
+   independent contexts keep rendering independently — the playback one is
+   fed continuously (even silence frames keep it rendering, so the audio
+   session never goes idle) while the capture one keeps streaming the mic.
+   The phone's echo canceller still works across them: it lives in the
+   OS audio session, which both contexts share, and its reference is
+   whatever this page is playing — which is exactly the laptop audio.
+
+   2.2 — why the speaker still cut out on lock, and what fixes it:
+   ----------------------------------------------------------------
+   The microphone survived locking because getUserMedia capture runs in
+   the OS audio session's record path, which iOS keeps alive. The speaker
+   did not, because plain Web Audio output (spkCtx.destination) is
+   treated by Safari as foreground-only audio: on lock, Safari suspends
+   that context and the worklet stops rendering, even though the socket
+   and the mic keep running. Resuming on visibilitychange cannot help —
+   while locked, the page is not visible to resume into.
+
+   The path iOS *does* keep alive across a lock is HTML media playback
+   (<audio>), the same path that powers lock-screen Now Playing. So the
+   speaker no longer ends at spkCtx.destination. It ends at a
+   MediaStreamDestination, whose stream is played by a real <audio>
+   element (spkAudio), with Media Session metadata so iOS treats it as
+   media playback. Two belts hold it up as well: a looping silent WAV
+   (keepAudio) that keeps the audio session from ever going idle, and a
+   2-second watchdog that re-resumes a suspended context and re-plays a
+   paused audio element whenever it can. If the <audio> route fails on
+   some browser, playback falls back to spkCtx.destination, so the
+   speaker still works in the foreground.
+   ========================================================================== */
+let ws, micCtx, spkCtx, micNode, spkNode, micGain, spkGain, stream, wakeLock;
+let spkAudio, keepAudio, spkDest, spkRoute = 'direct', watchdog = null;
+let running = false, reconnect = 0, sentBytes = 0, spkBytes = 0, clipTimer = null;
+let spkEnabled = true;
 
 function setState(text, cls) {
   $('state').textContent = text;
@@ -224,28 +303,45 @@ function fmtKB(kb) {
   return kb > 1024 ? (kb / 1024).toFixed(1) + ' MB' : kb + ' KB';
 }
 
-/* ---- mic volume -------------------------------------------------------
-   Applied as a GainNode ahead of the PCM conversion, so it scales the float
-   samples while they still have headroom. Doing it on the PC side would mean
-   amplifying audio that had already been quantised to 16-bit, raising the
-   noise floor along with the signal. */
 function applyGain(pct, persist) {
   $('volval').textContent = pct + '%';
-  if (gain && ctx) {
-    // Short ramp, since jumping gain.value outright produces an audible click.
-    gain.gain.setTargetAtTime(pct / 100, ctx.currentTime, 0.015);
+  if (micGain && micCtx) {
+    micGain.gain.setTargetAtTime(pct / 100, micCtx.currentTime, 0.015);
   }
   if (persist) { try { localStorage.setItem('unimic.gain', pct); } catch (_) {} }
 }
+function applySpkGain(pct, persist) {
+  $('spkvolval').textContent = pct + '%';
+  if (spkGain && spkCtx) {
+    spkGain.gain.setTargetAtTime(pct / 100, spkCtx.currentTime, 0.015);
+  }
+  if (persist) { try { localStorage.setItem('unimic.spkgain', pct); } catch (_) {} }
+}
 
-(function restoreGain() {
-  let saved = null;
-  try { saved = localStorage.getItem('unimic.gain'); } catch (_) {}
+(function restoreSettings() {
+  let saved = null, spk = null;
+  try {
+    saved = localStorage.getItem('unimic.gain');
+    spk = localStorage.getItem('unimic.spkgain');
+    const on = localStorage.getItem('unimic.spk');
+    if (on !== null) { spkEnabled = on !== '0'; $('spkOn').checked = spkEnabled; }
+  } catch (_) {}
   if (saved !== null && !isNaN(+saved)) $('vol').value = saved;
+  if (spk !== null && !isNaN(+spk)) $('spkvol').value = spk;
   $('volval').textContent = $('vol').value + '%';
+  $('spkvolval').textContent = $('spkvol').value + '%';
 })();
 
 $('vol').addEventListener('input', e => applyGain(+e.target.value, true));
+$('spkvol').addEventListener('input', e => applySpkGain(+e.target.value, true));
+$('spkOn').addEventListener('change', e => {
+  spkEnabled = e.target.checked;
+  try { localStorage.setItem('unimic.spk', spkEnabled ? '1' : '0'); } catch (_) {}
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({ type: 'spk', want: spkEnabled }));
+  }
+  if (!spkEnabled) $('spkmeter').style.width = '0%';
+});
 
 function flagClip() {
   $('clip').classList.add('on');
@@ -257,14 +353,12 @@ function flagClip() {
   }, 900);
 }
 
-// Batches 128-frame render quanta into ~20ms packets. Sending every quantum
-// would mean ~375 WebSocket frames a second, which is needless overhead on a
-// phone radio; 20ms keeps latency low while cutting that to 50.
-const workletSrc = `
+// Mic: batches 128-frame render quanta into ~20ms packets (960 frames).
+const micWorkletSrc = `
 class PCM extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.buf = new Int16Array(960);   // 20ms @ 48kHz
+    this.buf = new Int16Array(960);   // 20ms @ 48kHz, mono
     this.n = 0;
     this.peak = 0;
     this.clip = false;
@@ -293,6 +387,187 @@ class PCM extends AudioWorkletProcessor {
 registerProcessor('pcm', PCM);
 `;
 
+// Speaker: a jitter-buffering playback worklet (stereo, 48kHz).
+// The server sends exact 20ms frames (3840 bytes); the network does not
+// deliver them evenly, so this ring absorbs the jitter on the audio clock
+// itself. It pre-buffers ~100ms, plays silence on underrun and re-primes,
+// and drops the oldest audio if latency creeps past ~300ms — the same
+// policy as the server-side mic buffer, mirrored here.
+const spkWorkletSrc = `
+class Spk extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.CAP = 48000;                 // samples (0.5s stereo @ 48kHz)
+    this.buf = new Int16Array(this.CAP);
+    this.w = 0; this.r = 0; this.count = 0;   // count in samples
+    this.primed = false;
+    this.underruns = 0; this.dropped = 0;
+    this.peak = 0; this.ticks = 0;
+    this.port.onmessage = e => {
+      const pcm = e.data;             // Int16Array, stereo interleaved
+      if (!pcm || !pcm.length) return;
+      if (this.count + pcm.length > this.CAP) {
+        const excess = this.count + pcm.length - this.CAP;
+        this.r = (this.r + excess) % this.CAP;
+        this.count -= excess;
+        this.dropped += excess >> 1;  // frames
+      }
+      for (let i = 0; i < pcm.length; i++) {
+        this.buf[this.w] = pcm[i];
+        this.w = (this.w + 1) % this.CAP;
+      }
+      this.count += pcm.length;
+    };
+  }
+  process(inputs, outputs) {
+    const outL = outputs[0][0], outR = outputs[0][1] || outputs[0][0];
+    const need = outL.length * 2;     // samples for this quantum
+    if (!this.primed) {
+      if (this.count < 9600) {        // ~100ms stereo pre-buffer
+        outL.fill(0); outR.fill(0);
+        return true;
+      }
+      this.primed = true;
+    }
+    if (this.count < need) {
+      outL.fill(0); outR.fill(0);
+      this.count = 0; this.r = this.w;
+      this.underruns++;
+      this.primed = false;
+      return true;
+    }
+    for (let i = 0; i < outL.length; i++) {
+      const l = this.buf[this.r] / 32768;
+      this.r = (this.r + 1) % this.CAP;
+      const r = this.buf[this.r] / 32768;
+      this.r = (this.r + 1) % this.CAP;
+      outL[i] = l; outR[i] = r;
+      const a = l < 0 ? -l : l, b = r < 0 ? -r : r;
+      if (a > this.peak) this.peak = a;
+      if (b > this.peak) this.peak = b;
+    }
+    this.count -= need;
+    if (++this.ticks >= 20) {         // ~53ms: report level + buffer depth
+      this.ticks = 0;
+      this.port.postMessage({ type: 'spkstats', peak: this.peak,
+        bufferedMs: Math.round(this.count / 2 / 48),
+        underruns: this.underruns, dropped: this.dropped });
+      this.peak = 0;
+    }
+    return true;
+  }
+}
+registerProcessor('spk', Spk);
+`;
+
+function silentWavURL() {
+  // 1 second of silence, 8 kHz mono 16-bit WAV, built in memory.
+  // No file, no network: the keep-alive audio is generated, not fetched.
+  const rate = 8000, frames = rate;
+  const buf = new ArrayBuffer(44 + frames * 2);
+  const v = new DataView(buf);
+  const wstr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  wstr(0, 'RIFF'); v.setUint32(4, 36 + frames * 2, true); wstr(8, 'WAVE');
+  wstr(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  wstr(36, 'data'); v.setUint32(40, frames * 2, true);
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+}
+
+async function startKeepAlive() {
+  // Looping silence through a real <audio> element. It is inaudible,
+  // and its only job is to keep iOS from deciding the audio session is
+  // idle — and therefore suspendable — while the screen is locked.
+  // Started from the Start tap, so it counts as user-gesture playback.
+  try {
+    keepAudio = $('keepAudio');
+    keepAudio.src = silentWavURL();
+    keepAudio.volume = 1;
+    await keepAudio.play();
+  } catch (_) { keepAudio = null; }
+}
+
+function setupMediaSession() {
+  // Tells iOS this is media playback, which is what earns lock-screen
+  // Now Playing — and with it, background playback permission.
+  try {
+    if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: 'UniMic — Laptop audio', artist: 'UniMic', album: 'Phone speaker',
+    });
+    navigator.mediaSession.setActionHandler('play', () => {
+      if (spkAudio) spkAudio.play().catch(() => {});
+      if (keepAudio) keepAudio.play().catch(() => {});
+    });
+    navigator.mediaSession.setActionHandler('pause', () => {
+      // A lock-screen pause is the user muting the speaker, not stopping
+      // the mic: pause only the speaker element, never the session.
+      if (spkAudio) spkAudio.pause();
+    });
+  } catch (_) {}
+}
+
+function startWatchdog() {
+  stopWatchdog();
+  // While locked, timers are throttled but the page is alive (the mic
+  // proves it). Every 2 s, put back anything iOS suspended or paused.
+  watchdog = setInterval(() => {
+    if (!running) return;
+    if (micCtx && micCtx.state === 'suspended') micCtx.resume().catch(() => {});
+    if (spkCtx && spkCtx.state === 'suspended') spkCtx.resume().catch(() => {});
+    if (spkRoute === 'audio' && spkAudio && spkAudio.paused) {
+      spkAudio.play().catch(() => {});
+    }
+    if (keepAudio && keepAudio.paused) keepAudio.play().catch(() => {});
+  }, 2000);
+}
+function stopWatchdog() {
+  if (watchdog) { clearInterval(watchdog); watchdog = null; }
+}
+
+async function startSpkEngine() {
+  // Separate engine from micCtx — see the comment at the top of the script.
+  spkCtx = new (window.AudioContext || window.webkitAudioContext)({
+    sampleRate: 48000, latencyHint: 'interactive',
+  });
+  await spkCtx.resume();
+  const blob = new Blob([spkWorkletSrc], { type: 'application/javascript' });
+  await spkCtx.audioWorklet.addModule(URL.createObjectURL(blob));
+  spkNode = new AudioWorkletNode(spkCtx, 'spk', { numberOfOutputs: 1,
+    outputChannelCount: [2] });
+  spkNode.port.onmessage = e => {
+    const m = e.data;
+    if (!m || m.type !== 'spkstats') return;
+    $('spkmeter').style.width = Math.min(100, m.peak * 100) + '%';
+    $('s-spkbuf').textContent = m.bufferedMs + ' ms';
+    $('s-spkunder').textContent = m.underruns;
+  };
+  spkGain = spkCtx.createGain();
+  spkGain.gain.value = (+$('spkvol').value) / 100;
+  spkNode.connect(spkGain);
+
+  // Lock-screen route first: spkCtx -> MediaStreamDestination -> <audio>.
+  // The <audio> element is the output iOS keeps playing when locked.
+  // Fall back to the plain context destination if that route is refused.
+  spkRoute = 'direct';
+  try {
+    spkDest = spkCtx.createMediaStreamDestination();
+    spkGain.connect(spkDest);
+    spkAudio = $('spkAudio');
+    spkAudio.srcObject = spkDest.stream;
+    spkAudio.volume = 1;
+    spkAudio.muted = false;
+    await spkAudio.play();
+    spkRoute = 'audio';
+    setupMediaSession();
+  } catch (_) {
+    try { spkGain.disconnect(); } catch (_) {}
+    spkGain.connect(spkCtx.destination);
+    spkAudio = null;
+  }
+}
+
 async function start() {
   showErr('');
   $('start').disabled = true;
@@ -301,24 +576,43 @@ async function start() {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         noiseSuppression: $('ns').checked,
+        // Echo cancellation is what makes the speaker direction work:
+        // the laptop audio this phone plays is the reference it cancels.
         echoCancellation: $('ec').checked,
         autoGainControl: $('agc').checked,
         channelCount: 1,
       },
       video: false,
     });
+    if (!$('ec').checked) {
+      showErr('Echo cancellation is off — the other side will hear themselves. Turn it on in Capture.');
+    }
 
-    // Forcing 48kHz makes the browser resample for us, so the PC always gets
-    // exactly the rate it expects regardless of what the phone's mic runs at.
-    ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
-    await ctx.resume();
-    $('s-rate').textContent = (ctx.sampleRate / 1000) + ' kHz';
+    micCtx = new (window.AudioContext || window.webkitAudioContext)({
+      sampleRate: 48000, latencyHint: 'interactive',
+    });
+    await micCtx.resume();
+    $('s-rate').textContent = (micCtx.sampleRate / 1000) + ' kHz';
 
-    const blob = new Blob([workletSrc], { type: 'application/javascript' });
-    await ctx.audioWorklet.addModule(URL.createObjectURL(blob));
+    // Build both engines before connecting, so no downlink frame can
+    // arrive before spkCtx exists to play it.
+    const micBlob = new Blob([micWorkletSrc], { type: 'application/javascript' });
+    const micReady = micCtx.audioWorklet.addModule(URL.createObjectURL(micBlob));
+    let spkReady = Promise.resolve();
+    try {
+      spkReady = startSpkEngine();
+    } catch (e) {
+      $('spkhint').textContent = 'Speaker playback could not start on this browser (' + e.message + '). Microphone still works.';
+      spkEnabled = false;
+    }
+    await micReady;
+    await spkReady.catch(e => {
+      $('spkhint').textContent = 'Speaker playback could not start on this browser. Microphone still works.';
+      spkEnabled = false;
+    });
 
-    node = new AudioWorkletNode(ctx, 'pcm', { numberOfOutputs: 0 });
-    node.port.onmessage = e => {
+    micNode = new AudioWorkletNode(micCtx, 'pcm', { numberOfOutputs: 0 });
+    micNode.port.onmessage = e => {
       if (ws && ws.readyState === 1) {
         ws.send(e.data.pcm.buffer);
         sentBytes += e.data.pcm.byteLength;
@@ -328,15 +622,17 @@ async function start() {
       if (e.data.clip) flagClip();
     };
 
-    gain = ctx.createGain();
-    gain.gain.value = (+$('vol').value) / 100;
-    ctx.createMediaStreamSource(stream).connect(gain).connect(node);
+    micGain = micCtx.createGain();
+    micGain.gain.value = (+$('vol').value) / 100;
+    micCtx.createMediaStreamSource(stream).connect(micGain).connect(micNode);
 
     if ($('wake').checked && 'wakeLock' in navigator) {
       try { wakeLock = await navigator.wakeLock.request('screen'); } catch (_) {}
     }
 
+    await startKeepAlive();
     running = true;
+    startWatchdog();
     connect();
     $('start').textContent = 'Stop microphone';
     $('start').classList.add('stop');
@@ -354,8 +650,6 @@ async function start() {
 function connect() {
   if (!running) return;
   setState('Connecting…');
-  // The token proves we are the device that already holds the mic, so a
-  // dropped connection can be resumed by us and not stolen by someone else.
   let tok = null;
   try { tok = localStorage.getItem('unimic.token'); } catch (_) {}
   ws = new WebSocket(`wss://${location.host}/ws` +
@@ -366,22 +660,34 @@ function connect() {
     reconnect = 0;
     setState('Live', 'on');
     $('s-link').textContent = 'Up';
+    // Tell the server whether we want laptop audio (default: yes).
+    ws.send(JSON.stringify({ type: 'spk', want: spkEnabled }));
   };
   ws.onmessage = e => {
-    let m;
-    try { m = JSON.parse(e.data); } catch (_) { return; }
-    if (m.type === 'hello') {
-      try { localStorage.setItem('unimic.token', m.token); } catch (_) {}
-    } else if (m.type === 'stats') {
-      $('s-buf').textContent = m.buffer_ms + ' ms';
-      $('s-under').textContent = m.underruns;
+    if (typeof e.data === 'string') {
+      let m;
+      try { m = JSON.parse(e.data); } catch (_) { return; }
+      if (m.type === 'hello') {
+        try { localStorage.setItem('unimic.token', m.token); } catch (_) {}
+      } else if (m.type === 'stats') {
+        $('s-buf').textContent = m.buffer_ms + ' ms';
+        $('s-under').textContent = m.underruns;
+        if (m.speaker_sink) $('s-sink').textContent = m.speaker_sink;
+        $('s-spkrecv').textContent = fmtKB(m.spk_kb || 0);
+        $('s-spkcap').textContent = m.speaker_capturing ? 'Yes' : 'No';
+        if (m.spk_error) $('spkhint').textContent = 'Speaker feed: ' + m.spk_error;
+      }
+      return;
     }
+    // Binary from the server is always laptop audio (stereo PCM).
+    // Binary we send is always microphone audio — the socket itself
+    // tells the two apart, so there is no per-frame header to parse.
+    if (!spkEnabled || !spkNode) return;
+    spkBytes += e.data.byteLength;
+    spkNode.port.postMessage(new Int16Array(e.data), [e.data]);
   };
   ws.onclose = ev => {
     $('s-link').textContent = 'Down';
-
-    // Turned away by the lock. Retrying would just queue us up to snatch the
-    // mic the instant the other device blinks, so stop and say why.
     if (ev.code === 4001 || ev.code === 4002) {
       const msg = ev.code === 4001
         ? 'Another device is already using the microphone. It stays with whoever connected first.'
@@ -389,10 +695,7 @@ function connect() {
       stop().then(() => { showErr(msg); setState('In use elsewhere', 'err'); });
       return;
     }
-
     if (!running) return;
-    // The PC side may just be restarting; back off and keep trying rather
-    // than making the user tap Start again.
     const wait = Math.min(5000, 400 * Math.pow(2, reconnect++));
     setState(`Retry ${(wait / 1000).toFixed(1)}s`, 'err');
     setTimeout(connect, wait);
@@ -402,15 +705,22 @@ function connect() {
 
 async function stop() {
   running = false;
-  // 1000 tells the server this was deliberate, so it frees the mic straight
-  // away instead of holding it in reserve for us.
+  stopWatchdog();
+  if (spkAudio) { try { spkAudio.pause(); } catch (_) {} spkAudio.srcObject = null; spkAudio = null; }
+  if (keepAudio) { try { keepAudio.pause(); } catch (_) {} keepAudio.removeAttribute('src'); keepAudio.load(); keepAudio = null; }
+  spkDest = null; spkRoute = 'direct';
   if (ws) { ws.onclose = null; ws.close(1000, 'stop'); ws = null; }
-  if (node) { node.port.onmessage = null; node.disconnect(); node = null; }
-  if (gain) { gain.disconnect(); gain = null; }
+  if (micNode) { micNode.port.onmessage = null; micNode.disconnect(); micNode = null; }
+  if (spkNode) { spkNode.port.onmessage = null; spkNode.disconnect(); spkNode = null; }
+  if (micGain) { micGain.disconnect(); micGain = null; }
+  if (spkGain) { spkGain.disconnect(); spkGain = null; }
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-  if (ctx) { await ctx.close().catch(() => {}); ctx = null; }
+  // Close the two engines independently: one failing must not strand the other.
+  if (micCtx) { await micCtx.close().catch(() => {}); micCtx = null; }
+  if (spkCtx) { await spkCtx.close().catch(() => {}); spkCtx = null; }
   if (wakeLock) { try { await wakeLock.release(); } catch (_) {} wakeLock = null; }
   $('meter').style.width = '0%';
+  $('spkmeter').style.width = '0%';
   $('s-link').textContent = '–';
   $('start').textContent = 'Start microphone';
   $('start').classList.remove('stop');
@@ -419,11 +729,15 @@ async function stop() {
 
 $('start').onclick = () => (running ? stop() : start());
 
-// Screen-off or app-switch suspends the AudioContext on mobile; resume when
-// the user comes back so the stream picks up instead of silently dying.
+// A locked screen / app switch can suspend either engine; resume each one
+// on its own when the page is visible again, so one does not wait on the other.
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && ctx && ctx.state === 'suspended') ctx.resume();
-  if (!document.hidden && running && wakeLock === null && $('wake').checked
+  if (document.hidden) return;
+  if (micCtx && micCtx.state === 'suspended') micCtx.resume().catch(() => {});
+  if (spkCtx && spkCtx.state === 'suspended') spkCtx.resume().catch(() => {});
+  if (spkRoute === 'audio' && spkAudio && spkAudio.paused) spkAudio.play().catch(() => {});
+  if (keepAudio && keepAudio.paused) keepAudio.play().catch(() => {});
+  if (running && wakeLock === null && $('wake').checked
       && 'wakeLock' in navigator) {
     navigator.wakeLock.request('screen').then(l => wakeLock = l).catch(() => {});
   }
